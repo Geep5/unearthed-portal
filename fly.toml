@@ -1,0 +1,41 @@
+# Fly.io config for the Unearthed review portal. Secrets are set with `fly secrets set` (see README).
+app = "unearthed-portal"
+primary_region = "iad"
+
+[build]
+
+[env]
+  NODE_ENV = "production"
+  PORT = "8080"
+  PUBLIC_URL = "https://unearthed-portal.fly.dev"
+  DATABASE_PATH = "/data/portal.db"
+  SHOPIFY_SHOP = "gpiyp9-9t.myshopify.com"
+  SHOPIFY_API_VERSION = "2026-10"
+  # Switch to Regen's production base URL (and production key/secret) at go-live.
+  REGEN_BASE_URL = "https://staging.regentherapy.com/api/channel/v1"
+  REGEN_EXTERNAL_ID_PREFIX = "UW-"
+  POLL_INTERVAL_MS = "600000"
+
+# SQLite database (encrypted answers, cases, audit log). One machine only: SQLite is not shared across machines.
+[[mounts]]
+  source = "portal_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # The pollers run in-process, so the machine must stay up.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    path = "/healthz"
+    timeout = "5s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

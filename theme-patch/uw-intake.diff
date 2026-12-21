@@ -1,0 +1,41 @@
+--- a/sections/uw-intake.liquid
++++ b/sections/uw-intake.liquid
+@@ -79,14 +79,24 @@
+     if(kind!=='stop') toCart(kind,list);
+   }
+   function toCart(kind,list){
++    // Health answers go to the Unearthed review portal (encrypted at rest); the cart only carries the opaque intake_id.
++    var PORTAL={{ section.settings.portal_url | default: 'https://unearthed-portal.fly.dev' | json }};
++    var CONTACT={%- if customer -%}{"email":{{ customer.email | json }},"name":{{ customer.name | json }},"phone":{{ customer.phone | json }}}{%- else -%}{}{%- endif -%};
+     var P=new URLSearchParams(location.search), h=P.get('product')||D.consult_handle, vid=P.get('variant');
+-    var attrs={'Intake status': kind==='review'?'NEEDS PROVIDER REVIEW: '+list.join('; '):'Complete','Intake product': h};
+-    visible().forEach(function(st){st.q.forEach(function(q){var v=A[q.id]; if(empty(v)) return; attrs['Intake - '+q.label.slice(0,90)]=Array.isArray(v)?v.join(', '):(v===true?'Yes':String(v));});});
+-    if(A.bmi) attrs['Intake - BMI (calculated)']=String(A.bmi);
++    var answers={}, labels={}, variant, intakeId;
++    visible().forEach(function(st){st.q.forEach(function(q){var v=A[q.id]; if(empty(v)) return; answers[q.id]=v; labels[q.id]=q.label;});});
++    if(A.bmi) answers.bmi=A.bmi;
+     var btn=res.querySelector('[data-uw-checkout]'); btn.disabled=true; btn.textContent='Preparing your request…';
+     (vid?Promise.resolve(vid):fetch('/products/'+h+'.js').then(function(r){return r.json()}).then(function(p){return p.variants[0].id}))
+-    .then(function(v){return fetch('/cart/clear.js',{method:'POST'}).then(function(){return fetch('/cart/add.js',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({items:[{id:+v,quantity:1}]})})})})
+-    .then(function(r){if(!r.ok) throw 0; return fetch('/cart/update.js',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({attributes:attrs})})})
++    .then(function(v){variant=String(v); return fetch(PORTAL.replace(/\/$/,'')+'/api/intake',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({productHandle:h,variantId:variant,answers:answers,labels:labels,contact:CONTACT})})})
++    .then(function(r){if(!r.ok) throw 0; return r.json()})
++    .then(function(j){intakeId=j.intakeId; if(!intakeId) throw 0; return fetch('/cart/clear.js',{method:'POST'})})
++    .then(function(){return fetch('/cart/add.js',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({items:[{id:+variant,quantity:1}]})})})
++    .then(function(r){if(!r.ok) throw 0; return fetch('/cart.js').then(function(c){return c.json()})})
++    .then(function(cart){
++      // Blank every other cart attribute (an empty value removes it), so answers saved by the old intake never reach the order.
++      var attrs={}; Object.keys(cart.attributes||{}).forEach(function(k){attrs[k]=''}); attrs.intake_id=intakeId;
++      return fetch('/cart/update.js',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({attributes:attrs})})})
+     .then(function(r){if(!r.ok) throw 0; btn.disabled=false; btn.textContent='Continue to request';})
+     .catch(function(){btn.textContent='Something went wrong. Please refresh and try again.'});
+   }
+@@ -97,6 +107,7 @@
+ {"name":"UW intake","settings":[
+  {"type":"text","id":"eyebrow","label":"Eyebrow","default":"Medical intake"},
+  {"type":"text","id":"heading","label":"Heading","default":"Start your consultation"},
+- {"type":"richtext","id":"review_banner","label":"Banner"}],
++ {"type":"richtext","id":"review_banner","label":"Banner"},
++ {"type":"text","id":"portal_url","label":"Review portal URL","default":"https://unearthed-portal.fly.dev","info":"Intake answers are sent here; only the intake id is stored in the cart."}],
+  "presets":[{"name":"UW intake"}]}
+ {% endschema %}
