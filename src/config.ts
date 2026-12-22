@@ -18,7 +18,34 @@ export interface Config {
   };
   regen: { baseUrl: string; apiKey: string; webhookSecret: string; externalIdPrefix: string };
   email: { resendApiKey: string | null; from: string; replyTo: string };
+  payment: PaymentSettings;
+  notify: NotifySettings;
   pollIntervalMs: number;
+}
+
+export type PaymentMode = 'zelle' | 'card';
+
+/**
+ * `zelle` (interim, no card processor): orders arrive unpaid; approval asks the customer to pay by Zelle and the
+ * pharmacy order is placed once staff mark the payment received. `card`: orders are paid at checkout; approval places
+ * the pharmacy order directly.
+ */
+export interface PaymentSettings {
+  mode: PaymentMode;
+  zelleRecipient: string;
+  zelleDisplayName: string;
+  /** Days after approval before an unpaid order is cancelled. */
+  windowDays: number;
+  /** Days after approval when the payment reminder goes out. */
+  reminderDays: number;
+  /** Storefront URL used in the expiry email's reorder instructions. */
+  storeUrl: string;
+}
+
+/** Staff notifications. Recipients may be a plain Gmail inbox, so these never carry customer names or answers. */
+export interface NotifySettings {
+  emails: string[];
+  portalBaseUrl: string;
 }
 
 function req(env: NodeJS.ProcessEnv, name: string): string {
@@ -34,18 +61,33 @@ export function parseKey(value: string): Buffer {
   return key;
 }
 
+const list = (value: string) =>
+  value
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+function positiveInt(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
+  const n = Number(env[name] ?? fallback);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`${name} must be a positive whole number`);
+  return n;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const shop = req(env, 'SHOPIFY_SHOP');
+  const publicUrl = (env.PUBLIC_URL ?? 'http://localhost:8080').replace(/\/$/, '');
+  const mode = env.PAYMENT_MODE || 'zelle';
+  if (mode !== 'zelle' && mode !== 'card') throw new Error('PAYMENT_MODE must be "zelle" or "card"');
+  const windowDays = positiveInt(env, 'PAYMENT_WINDOW_DAYS', 5);
+  const reminderDays = positiveInt(env, 'PAYMENT_REMINDER_DAYS', 3);
+  if (reminderDays >= windowDays) throw new Error('PAYMENT_REMINDER_DAYS must be less than PAYMENT_WINDOW_DAYS');
   return {
     port: Number(env.PORT ?? 8080),
     production: env.NODE_ENV === 'production',
-    publicUrl: (env.PUBLIC_URL ?? 'http://localhost:8080').replace(/\/$/, ''),
+    publicUrl,
     dbPath: env.DATABASE_PATH ?? './data/portal.db',
     intakeKey: parseKey(req(env, 'INTAKE_ENCRYPTION_KEY')),
-    allowedOrigins: (env.ALLOWED_ORIGINS ?? `https://unearthed-wellness.com,https://www.unearthed-wellness.com,https://${shop}`)
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean),
+    allowedOrigins: list(env.ALLOWED_ORIGINS ?? `https://unearthed-wellness.com,https://www.unearthed-wellness.com,https://${shop}`),
     intakeRateLimit: {
       max: Number(env.INTAKE_RATE_LIMIT_MAX ?? 10),
       windowMs: Number(env.INTAKE_RATE_LIMIT_WINDOW_MS ?? 10 * 60_000),
@@ -68,6 +110,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       resendApiKey: env.RESEND_API_KEY || null,
       from: env.EMAIL_FROM ?? 'Unearthed Wellness <hello@unearthed-wellness.com>',
       replyTo: env.EMAIL_REPLY_TO ?? 'hello@unearthed-wellness.com',
+    },
+    payment: {
+      mode,
+      zelleRecipient: env.ZELLE_RECIPIENT || 'eadenwellness@gmail.com',
+      zelleDisplayName: env.ZELLE_DISPLAY_NAME || 'Eaden Inc.',
+      windowDays,
+      reminderDays,
+      storeUrl: (env.STORE_URL || 'https://unearthed-wellness.com').replace(/\/$/, ''),
+    },
+    notify: {
+      emails: list(env.NOTIFY_EMAILS ?? 'eadenwellness@gmail.com'),
+      portalBaseUrl: (env.PORTAL_BASE_URL || publicUrl).replace(/\/$/, ''),
     },
     pollIntervalMs: Number(env.POLL_INTERVAL_MS ?? 10 * 60_000),
   };

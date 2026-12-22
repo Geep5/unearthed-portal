@@ -1,6 +1,11 @@
-// Fallback pollers: Shopify orders (missed orders/create webhooks) and Regen orders (source of truth for status).
+// Fallback pollers: Shopify orders (missed orders/create webhooks) and Regen orders (source of truth for status),
+// plus the scheduled jobs: new-case notifications (retry), Zelle payment reminders/expiry, and the daily staff digest.
 import { getKv, setKv } from './db.ts';
+import { notifyNewCases, sendDigestIfDue } from './notify.ts';
+import { runPaymentDeadlines } from './payments.ts';
 import { applyRegenOrder, casesNeedingFulfillmentSync, type Deps, ingestOrder, syncFulfillment } from './reviews.ts';
+
+const SCHEDULER_INTERVAL_MS = 5 * 60_000;
 
 const LOOKBACK_MS = 14 * 24 * 60 * 60_000;
 
@@ -54,24 +59,50 @@ export async function runPolls(deps: Deps, shopifyOrdersSince: string | null): P
   running = true;
   try {
     const s = await pollShopifyOrders(deps, shopifyOrdersSince);
+    const notified = await notifyNewCases(deps);
     const r = await pollRegenOrders(deps);
-    return `Shopify: ${s.seen} recent orders, ${s.created} new cases. Regen: ${r.seen} updates, ${r.applied} applied, ${r.retried} fulfillment retries.`;
+    return `Shopify: ${s.seen} recent orders, ${s.created} new cases (${notified} staff notifications). Regen: ${r.seen} updates, ${r.applied} applied, ${r.retried} fulfillment retries.`;
   } finally {
     running = false;
   }
 }
 
+let scheduling = false;
+
+/** Runs the scheduled jobs once; returns null if a run is already in progress. */
+export async function runScheduledJobs(deps: Deps, at = new Date()): Promise<string | null> {
+  if (scheduling) return null;
+  scheduling = true;
+  try {
+    const notified = await notifyNewCases(deps);
+    const p = await runPaymentDeadlines(deps, at);
+    const digest = await sendDigestIfDue(deps, at);
+    return `notified ${notified}, reminded ${p.reminded}, expired ${p.expired}, failed ${p.failed}, digest ${digest === 'not_due' ? 'not due' : `${digest} waiting`}`;
+  } finally {
+    scheduling = false;
+  }
+}
+
 export function startPollers(deps: Deps, opts: { intervalMs: number; shopifyOrdersSince: string | null }): () => void {
   const log = deps.log ?? console.log;
-  const run = () =>
+  const poll = () =>
     runPolls(deps, opts.shopifyOrdersSince).then(
       (summary) => summary && log(`[poll] ${summary}`),
       (err: Error) => log(`[poll] failed: ${err.message}`),
     );
-  const first = setTimeout(run, 5_000);
-  const timer = setInterval(run, opts.intervalMs);
+  const schedule = () =>
+    runScheduledJobs(deps).then(
+      (summary) => summary && log(`[scheduler] ${summary}`),
+      (err: Error) => log(`[scheduler] failed: ${err.message}`),
+    );
+  const first = setTimeout(poll, 5_000);
+  const firstSchedule = setTimeout(schedule, 30_000);
+  const timer = setInterval(poll, opts.intervalMs);
+  const scheduleTimer = setInterval(schedule, SCHEDULER_INTERVAL_MS);
   return () => {
     clearTimeout(first);
+    clearTimeout(firstSchedule);
     clearInterval(timer);
+    clearInterval(scheduleTimer);
   };
 }

@@ -9,6 +9,8 @@ import { createSession, destroySession, getSession, login, type User } from './a
 import { randomId, safeEqual } from './crypto.ts';
 import { deliverySeen, markDelivery } from './db.ts';
 import { answerRows, createIntake, parseIntakePayload, redFlags, stateMismatch, ValidationError } from './intake.ts';
+import { notifyNewCases } from './notify.ts';
+import { markPaymentReceived, retryPharmacy } from './payments.ts';
 import { runPolls } from './pollers.ts';
 import { RateLimiter } from './ratelimit.ts';
 import type { RegenOrder } from './regen.ts';
@@ -16,7 +18,9 @@ import {
   applyRegenOrder,
   approve,
   audit,
+  awaitsZellePayment,
   clearFlag,
+  countQueueTabs,
   DecisionError,
   type Deps,
   deny,
@@ -26,6 +30,8 @@ import {
   listAudit,
   listReviews,
   precheck,
+  QUEUE_TABS,
+  type QueueTab,
 } from './reviews.ts';
 import { verifyRegenSignature, verifyShopifyHmac } from './signatures.ts';
 import { deleteSkuMapping, listSkuMap, upsertSkuMapping } from './skumap.ts';
@@ -50,7 +56,11 @@ const CSS = readFileSync(new URL('./static/portal.css', import.meta.url), 'utf8'
 
 const DONE: Record<string, string> = {
   approved: 'Approved. The pharmacy order was placed and the customer was emailed.',
+  awaiting_payment: 'Approved. The customer was emailed the Zelle payment instructions; the case is now under Awaiting payment.',
   denied: 'Denied. The order was cancelled and refunded, and the customer was emailed.',
+  denied_unpaid: 'Denied. The unpaid order was cancelled (nothing to refund), and the customer was emailed.',
+  paid: 'Payment recorded. The order was marked paid in Shopify, sent to the pharmacy, and the customer was emailed.',
+  sent: 'Sent to the pharmacy, and the customer was emailed.',
   resolved: 'Marked resolved.',
   sku_saved: 'Mapping saved.',
   sku_removed: 'Mapping removed.',
@@ -149,6 +159,8 @@ export function createApp(opts: AppOptions): Hono {
       if (order) {
         const res = ingestOrder(deps, order, 'shopify-webhook');
         log(`[shopify-webhook] ${order.name}: ${'skipped' in res ? `skipped (${res.skipped})` : res.created ? 'case created' : 'already known'}`);
+        // Not awaited: Shopify expects a quick answer. Unsent notifications are retried by the scheduler.
+        if ('created' in res && res.created) void notifyNewCases(deps).catch((err: Error) => log(`[notify] failed: ${err.message}`));
       }
     } catch (err) {
       log(`[shopify-webhook] ${orderId} failed: ${(err as Error).message}`);
@@ -259,22 +271,28 @@ export function createApp(opts: AppOptions): Hono {
   });
 
   const actorOf = (u: User) => ({ id: u.id, label: u.email });
-  const requireRole = (c: Context<Env>, role: User['role']) =>
-    c.get('user').role === role
+  const requireRole = (c: Context<Env>, ...roles: User['role'][]) =>
+    roles.includes(c.get('user').role)
       ? null
       : c.html(layout({ title: 'Not allowed', user: c.get('user'), csrf: c.get('csrf'), error: 'Your role cannot do this.', body: html`<p><a href="/admin">← Queue</a></p>` }), 403);
 
-  admin.get('/', (c) =>
-    c.html(
+  const renderQueue = (c: Context<Env>, extra: { notice?: string | null; error?: string | null } = {}) => {
+    const requested = c.req.query('tab') ?? '';
+    const tab: QueueTab = (QUEUE_TABS as readonly string[]).includes(requested) ? (requested as QueueTab) : 'review';
+    return c.html(
       queuePage({
         user: c.get('user'),
         csrf: c.get('csrf'),
-        pending: listReviews(deps, 'pending'),
+        tab,
+        counts: countQueueTabs(db),
+        rows: listReviews(deps, tab),
         attention: listReviews(deps, 'attention'),
-        notice: DONE[c.req.query('done') ?? ''] ?? null,
+        ...extra,
       }),
-    ),
-  );
+    );
+  };
+
+  admin.get('/', (c) => renderQueue(c, { notice: DONE[c.req.query('done') ?? ''] ?? null }));
 
   const renderReview = async (c: Context<Env>, id: number, extra: { error?: string | null; notice?: string | null } = {}, status: 200 | 422 = 200) => {
     const review = getReview(deps, id);
@@ -296,6 +314,7 @@ export function createApp(opts: AppOptions): Hono {
         flags,
         check: await precheck(deps, review),
         audit: listAudit(deps, { reviewId: id }),
+        zelle: { awaitsZelle: awaitsZellePayment(deps, review), recipient: deps.payment.zelleRecipient, displayName: deps.payment.zelleDisplayName },
         ...extra,
       }),
       status,
@@ -304,24 +323,55 @@ export function createApp(opts: AppOptions): Hono {
 
   admin.get('/reviews/:id', (c) => renderReview(c, Number(c.req.param('id')), { notice: DONE[c.req.query('done') ?? ''] ?? null }));
 
-  for (const [path, action, done] of [
-    ['approve', approve, 'approved'],
-    ['deny', deny, 'denied'],
-  ] as const) {
-    admin.post(`/reviews/:id/${path}`, async (c) => {
-      const id = Number(c.req.param('id'));
-      const forbidden = requireRole(c, 'medical_director');
-      if (forbidden) return forbidden;
-      const form = await c.req.parseBody();
-      try {
-        await action(deps, actorOf(c.get('user')), id, String(form.note ?? ''));
-      } catch (err) {
-        if (!(err instanceof DecisionError)) log(`[decision] ${path} case ${id} failed: ${(err as Error).stack}`);
-        return renderReview(c, id, { error: (err as Error).message }, 422);
-      }
-      return c.redirect(`/admin/reviews/${id}?done=${done}`, 303);
+  /** Runs a case action and redirects to the case with a `done` notice, or re-renders it with the error. */
+  const caseAction = async (c: Context<Env>, id: number, name: string, run: () => Promise<string>) => {
+    let done: string;
+    try {
+      done = await run();
+    } catch (err) {
+      if (!(err instanceof DecisionError)) log(`[case] ${name} case ${id} failed: ${(err as Error).stack}`);
+      return renderReview(c, id, { error: (err as Error).message }, 422);
+    }
+    return c.redirect(`/admin/reviews/${id}?done=${done}`, 303);
+  };
+
+  admin.post('/reviews/:id/approve', async (c) => {
+    const forbidden = requireRole(c, 'medical_director');
+    if (forbidden) return forbidden;
+    const id = Number(c.req.param('id'));
+    const note = String((await c.req.parseBody()).note ?? '');
+    return caseAction(c, id, 'approve', () => approve(deps, actorOf(c.get('user')), id, note));
+  });
+
+  admin.post('/reviews/:id/deny', async (c) => {
+    const forbidden = requireRole(c, 'medical_director');
+    if (forbidden) return forbidden;
+    const id = Number(c.req.param('id'));
+    const note = String((await c.req.parseBody()).note ?? '');
+    return caseAction(c, id, 'deny', async () => ((await deny(deps, actorOf(c.get('user')), id, note)).refunded ? 'denied' : 'denied_unpaid'));
+  });
+
+  admin.post('/reviews/:id/payment', async (c) => {
+    const forbidden = requireRole(c, 'admin', 'medical_director');
+    if (forbidden) return forbidden;
+    const id = Number(c.req.param('id'));
+    const form = await c.req.parseBody();
+    const input = { amount: String(form.amount ?? ''), note: String(form.note ?? '').slice(0, 500) };
+    return caseAction(c, id, 'payment', async () => {
+      await markPaymentReceived(deps, actorOf(c.get('user')), id, input);
+      return 'paid';
     });
-  }
+  });
+
+  admin.post('/reviews/:id/retry-pharmacy', async (c) => {
+    const forbidden = requireRole(c, 'admin', 'medical_director');
+    if (forbidden) return forbidden;
+    const id = Number(c.req.param('id'));
+    return caseAction(c, id, 'retry-pharmacy', async () => {
+      await retryPharmacy(deps, actorOf(c.get('user')), id);
+      return 'sent';
+    });
+  });
 
   admin.post('/reviews/:id/resolve', async (c) => {
     const id = Number(c.req.param('id'));
@@ -407,9 +457,7 @@ export function createApp(opts: AppOptions): Hono {
       notice = '';
       error = `Check failed: ${(err as Error).message}`;
     }
-    return c.html(
-      queuePage({ user: c.get('user'), csrf: c.get('csrf'), pending: listReviews(deps, 'pending'), attention: listReviews(deps, 'attention'), notice, error }),
-    );
+    return renderQueue(c, { notice, error });
   });
 
   app.route('/admin', admin);

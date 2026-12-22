@@ -137,12 +137,15 @@ describe('approve', () => {
     assert.equal(getReview(deps, reviewId)?.lastError, null);
   });
 
-  test('treats an order Regen returns as rejected as a failure', async () => {
+  test('treats an order Regen returns as rejected as a failure; staff are notified, the customer is not emailed', async () => {
     const { deps, regen, mailer, reviewId } = setup();
     regen.respond = (req) => ({ status: 201, headers: new Headers(), body: regenOrder(req.externalId, { status: 'rejected', statusReason: 'Buyer not eligible' }) });
     await assert.rejects(approve(deps, director, reviewId, 'ok'), /Buyer not eligible/);
     assert.equal(getReview(deps, reviewId)?.status, 'pending_review');
-    assert.equal(mailer.sent.length, 0);
+    assert.deepEqual(
+      mailer.sent.map((m) => [m.to, m.subject]),
+      [['eadenwellness@gmail.com', 'Pharmacy rejected order #1001']],
+    );
   });
 
   test('approves without a pharmacy order when every line is a non-pharmacy item', async () => {
@@ -159,7 +162,7 @@ describe('deny', () => {
   test('cancels + refunds in Shopify, marks denied, sends the denial email', async () => {
     const { deps, shopify, regen, mailer, reviewId, order: o } = setup();
     await deny(deps, director, reviewId, 'Contraindication');
-    assert.deepEqual(shopify.cancelled.map((c) => c.id), [o.id]);
+    assert.deepEqual(shopify.cancelled.map((c) => [c.id, c.refund]), [[o.id, true]]);
     assert.equal(regen.requests.length, 0);
     const r = getReview(deps, reviewId);
     assert.equal(r?.status, 'denied');
@@ -253,10 +256,14 @@ describe('Regen updates', () => {
     assert.equal(getReview(deps, reviewId)?.regen.status, 'accepted');
   });
 
-  test('rejected or cancelled by Regen flags the case for an admin', async () => {
-    const { deps, reviewId } = await approved();
+  test('rejected or cancelled by Regen flags the case for an admin and notifies staff (without the reason)', async () => {
+    const { deps, mailer, reviewId } = await approved();
     await applyRegenOrder(deps, regenOrder('UW-1001', { status: 'rejected', statusReason: 'Out of stock', updatedAt: at(10) }), 'test');
     assert.match(getReview(deps, reviewId)?.flag ?? '', /Regen rejected this order: Out of stock/);
+    const staff = mailer.sent.filter((m) => m.to === 'eadenwellness@gmail.com');
+    assert.equal(staff.length, 1);
+    assert.match(staff[0].text, /https:\/\/portal\.test\/admin\/reviews\/1/);
+    assert.doesNotMatch(staff[0].text, /Out of stock|Pat|pat@example\.com/);
   });
 
   test('ignores orders that are not ours', async () => {

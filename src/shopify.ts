@@ -32,6 +32,13 @@ export interface OrderSnapshot {
   shippingAddress: Address | null;
   lines: OrderLine[];
   intakeId: string | null;
+  /** Current order total (after edits/refunds). Absent on snapshots stored before it was captured. */
+  total?: Money | null;
+}
+
+export interface Money {
+  amount: string; // decimal string, e.g. "149.00"
+  currencyCode: string;
 }
 
 export interface Tracking {
@@ -43,8 +50,13 @@ export interface Tracking {
 export interface ShopifyPort {
   getOrder(id: string): Promise<OrderSnapshot | null>;
   listOrdersCreatedSince(sinceIso: string): Promise<OrderSnapshot[]>;
-  /** Cancels with a refund to the original payment method, restocks, does not notify the customer. */
-  cancelOrder(id: string, staffNote: string): Promise<void>;
+  /**
+   * Cancels and restocks without notifying the customer. `refund: true` refunds to the original payment method;
+   * `false` for orders that were never paid (manual payment still pending).
+   */
+  cancelOrder(id: string, staffNote: string, opts: { refund: boolean }): Promise<void>;
+  /** orderMarkAsPaid: records the outstanding balance as paid (manual payment received outside Shopify). */
+  markOrderPaid(id: string): Promise<void>;
   /** Fulfills every open fulfillment order of the order with tracking; notifies the customer. */
   fulfillOrder(id: string, tracking: Tracking): Promise<string>;
   updateTracking(fulfillmentId: string, tracking: Tracking): Promise<void>;
@@ -62,6 +74,7 @@ export class ShopifyError extends Error {
 
 const ORDER_FIELDS = `
   id name createdAt cancelledAt displayFinancialStatus email phone
+  currentTotalPriceSet { shopMoney { amount currencyCode } }
   customAttributes { key value }
   customer { id firstName lastName email phone }
   shippingAddress { name address1 address2 city provinceCode zip countryCodeV2 phone }
@@ -76,6 +89,7 @@ interface GqlOrder {
   displayFinancialStatus: string | null;
   email: string | null;
   phone: string | null;
+  currentTotalPriceSet: { shopMoney: Money } | null;
   customAttributes: { key: string; value: string | null }[];
   customer: { id: string; firstName: string | null; lastName: string | null; email: string | null; phone: string | null } | null;
   shippingAddress: {
@@ -121,6 +135,7 @@ export function toSnapshot(o: GqlOrder): OrderSnapshot {
       quantity: l.quantity,
     })),
     intakeId: o.customAttributes.find((x) => x.key === 'intake_id')?.value?.trim() || null,
+    total: o.currentTotalPriceSet?.shopMoney ?? null,
   };
 }
 
@@ -196,20 +211,31 @@ export class ShopifyClient implements ShopifyPort {
     return out;
   }
 
-  async cancelOrder(id: string, staffNote: string): Promise<void> {
+  async cancelOrder(id: string, staffNote: string, opts: { refund: boolean }): Promise<void> {
     const data = await this.graphql<{
       orderCancel: { job: { id: string } | null; orderCancelUserErrors: { field: string[] | null; message: string; code: string | null }[] };
     }>(
-      `mutation($orderId: ID!, $staffNote: String) {
-        orderCancel(orderId: $orderId, reason: OTHER, refundMethod: { originalPaymentMethodsRefund: true },
+      `mutation($orderId: ID!, $staffNote: String, $refund: Boolean!) {
+        orderCancel(orderId: $orderId, reason: OTHER, refundMethod: { originalPaymentMethodsRefund: $refund },
                     restock: true, notifyCustomer: false, staffNote: $staffNote) {
           job { id } orderCancelUserErrors { field message code }
         }
       }`,
-      { orderId: id, staffNote },
+      { orderId: id, staffNote, refund: opts.refund },
     );
     const errors = data.orderCancel.orderCancelUserErrors;
     if (errors.length) throw new ShopifyError(`Shopify orderCancel: ${errors.map((e) => e.message).join('; ')}`, errors);
+  }
+
+  async markOrderPaid(id: string): Promise<void> {
+    const data = await this.graphql<{ orderMarkAsPaid: { userErrors: { field: string[] | null; message: string }[] } }>(
+      `mutation($input: OrderMarkAsPaidInput!) {
+        orderMarkAsPaid(input: $input) { order { id displayFinancialStatus } userErrors { field message } }
+      }`,
+      { input: { id } },
+    );
+    const errors = data.orderMarkAsPaid.userErrors;
+    if (errors.length) throw new ShopifyError(`Shopify orderMarkAsPaid: ${errors.map((e) => e.message).join('; ')}`, errors);
   }
 
   async fulfillOrder(id: string, tracking: Tracking): Promise<string> {

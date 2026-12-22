@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS reviews (
   ship_state TEXT,
   intake_id TEXT,
   snapshot_enc TEXT NOT NULL,         -- AES-256-GCM: customer, addresses, line items
-  status TEXT NOT NULL DEFAULT 'pending_review',   -- pending_review | approved | denied
+  status TEXT NOT NULL DEFAULT 'pending_review',   -- see ReviewStatus in reviews.ts
   decided_by INTEGER REFERENCES users(id),
   decided_at TEXT,
   decision_note_enc TEXT,
@@ -97,11 +97,39 @@ CREATE TABLE IF NOT EXISTS kv (
 );
 `;
 
+/**
+ * Columns added after the first release. Applied with ALTER TABLE on existing databases (and on fresh ones, after
+ * SCHEMA), so both end up identical. `backfill` runs once, right after its column is added.
+ */
+const ADDED_REVIEW_COLUMNS: { name: string; type: string; backfill?: string }[] = [
+  // Staff "new questionnaire" email sent. Cases that existed before this column are treated as already notified.
+  { name: 'notified_at', type: 'TEXT', backfill: 'UPDATE reviews SET notified_at = ingested_at' },
+  { name: 'amount_due', type: 'TEXT' }, // decimal string, order total at approval
+  { name: 'currency', type: 'TEXT' },
+  { name: 'payment_due_at', type: 'TEXT' }, // Zelle: approval + payment window
+  { name: 'payment_reminder_at', type: 'TEXT' }, // Zelle: reminder email sent
+  { name: 'paid_at', type: 'TEXT' },
+  { name: 'paid_by', type: 'INTEGER REFERENCES users(id)' },
+  { name: 'paid_amount', type: 'TEXT' },
+  { name: 'payment_note_enc', type: 'TEXT' }, // AES-256-GCM: Zelle confirmation note
+  { name: 'closed_at', type: 'TEXT' }, // expired (unpaid) cases
+];
+
+function migrate(db: DB): void {
+  const have = new Set((db.prepare('PRAGMA table_info(reviews)').all() as { name: string }[]).map((c) => c.name));
+  for (const col of ADDED_REVIEW_COLUMNS) {
+    if (have.has(col.name)) continue;
+    db.exec(`ALTER TABLE reviews ADD COLUMN ${col.name} ${col.type}`);
+    if (col.backfill) db.exec(col.backfill);
+  }
+}
+
 export function openDb(path: string): DB {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
   db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
   db.exec(SCHEMA);
+  migrate(db);
   return db;
 }
 

@@ -207,8 +207,17 @@ record({
     key: randomBytes(32),
     shopify: new ShopifyClient({ shop: 'unused.myshopify.com', clientId: 'unused', clientSecret: 'unused', apiVersion: '2026-10' }),
     regen,
-    mailer: new LogMailer(),
+    mailer: new LogMailer({ from: 'unused' }),
     externalIdPrefix: 'UW-',
+    payment: {
+      mode: 'card' as const,
+      zelleRecipient: 'unused',
+      zelleDisplayName: 'unused',
+      windowDays: 5,
+      reminderDays: 3,
+      storeUrl: 'https://unearthed-wellness.com',
+    },
+    notify: { emails: [], portalBaseUrl: 'http://localhost:8080' },
     log: () => {},
   };
   const app = createApp({

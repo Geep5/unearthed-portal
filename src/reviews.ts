@@ -1,8 +1,12 @@
 // Review cases: order ingestion, the approve/deny decision flow, and Regen status → Shopify fulfillment sync.
+// The Zelle payment lifecycle after approval (mark paid, reminders, expiry) is in payments.ts.
+import { endOfBusinessDay } from './clock.ts';
+import type { NotifySettings, PaymentSettings } from './config.ts';
 import { decrypt, decryptJson, encrypt, encryptJson } from './crypto.ts';
 import { type DB, now, tx } from './db.ts';
-import { approvalEmail, denialEmail, type EmailMessage, type Mailer } from './email.ts';
+import { approvalEmail, approvalZelleEmail, denialEmail, type EmailMessage, formatMoney, type Mailer, type ZelleDetails } from './email.ts';
 import { getIntake, type StoredIntake } from './intake.ts';
+import { notifyRegenProblem } from './notify.ts';
 import { RegenError, type RegenOrder, type RegenOrderRequest, type RegenPort, toRegenAddress } from './regen.ts';
 import type { OrderSnapshot, ShopifyPort } from './shopify.ts';
 import { type MappedLines, mapOrderLines, restrictedSkus } from './skumap.ts';
@@ -14,6 +18,8 @@ export interface Deps {
   regen: RegenPort;
   mailer: Mailer;
   externalIdPrefix: string;
+  payment: PaymentSettings;
+  notify: NotifySettings;
   log?: (msg: string) => void;
 }
 
@@ -22,7 +28,12 @@ export interface Actor {
   label: string; // user email, or "system:<component>"
 }
 
-export type ReviewStatus = 'pending_review' | 'approved' | 'denied';
+/**
+ * pending_review → approved (paid order: Regen order placed) | denied
+ * pending_review → awaiting_payment (Zelle) → paid_pending_fulfillment → approved (Regen order placed)
+ *                                          ↘ expired (payment window passed; Shopify order cancelled)
+ */
+export type ReviewStatus = 'pending_review' | 'awaiting_payment' | 'paid_pending_fulfillment' | 'approved' | 'denied' | 'expired';
 
 export interface Review {
   id: number;
@@ -51,6 +62,18 @@ export interface Review {
   shopifyFulfillmentId: string | null;
   shippedAt: string | null;
   deliveredAt: string | null;
+  notifiedAt: string | null;
+  payment: {
+    amountDue: string | null;
+    currency: string | null;
+    dueAt: string | null;
+    reminderAt: string | null;
+    paidAt: string | null;
+    paidBy: string | null;
+    paidAmount: string | null;
+    note: string | null;
+  };
+  closedAt: string | null;
   order: OrderSnapshot;
 }
 
@@ -81,11 +104,24 @@ interface ReviewRow {
   shopify_tracking: string | null;
   shipped_at: string | null;
   delivered_at: string | null;
+  notified_at: string | null;
+  amount_due: string | null;
+  currency: string | null;
+  payment_due_at: string | null;
+  payment_reminder_at: string | null;
+  paid_at: string | null;
+  paid_by_email: string | null;
+  paid_amount: string | null;
+  payment_note_enc: string | null;
+  closed_at: string | null;
 }
 
 export class DecisionError extends Error {}
 
 const ELIGIBLE_FINANCIAL = ['PAID', 'PARTIALLY_PAID', 'AUTHORIZED'];
+/** Zelle mode: orders placed with the manual payment method arrive unpaid. */
+const ELIGIBLE_FINANCIAL_ZELLE = [...ELIGIBLE_FINANCIAL, 'PENDING'];
+export const DAY_MS = 24 * 60 * 60_000;
 const SHIPPED_STATES = ['shipped', 'in_transit', 'delivered'];
 const NOTE_AAD = 'note';
 
@@ -150,7 +186,8 @@ export function listAudit(deps: Pick<Deps, 'db' | 'key'>, opts: { reviewId?: num
 
 // ---- loading ----------------------------------------------------------------------
 
-const SELECT_REVIEW = `SELECT r.*, u.email AS decided_by_email FROM reviews r LEFT JOIN users u ON u.id = r.decided_by`;
+const SELECT_REVIEW = `SELECT r.*, u.email AS decided_by_email, p.email AS paid_by_email FROM reviews r
+  LEFT JOIN users u ON u.id = r.decided_by LEFT JOIN users p ON p.id = r.paid_by`;
 
 function toReview(key: Buffer, r: ReviewRow): Review {
   return {
@@ -180,6 +217,18 @@ function toReview(key: Buffer, r: ReviewRow): Review {
     shopifyFulfillmentId: r.shopify_fulfillment_id,
     shippedAt: r.shipped_at,
     deliveredAt: r.delivered_at,
+    notifiedAt: r.notified_at,
+    payment: {
+      amountDue: r.amount_due,
+      currency: r.currency,
+      dueAt: r.payment_due_at,
+      reminderAt: r.payment_reminder_at,
+      paidAt: r.paid_at,
+      paidBy: r.paid_by_email,
+      paidAmount: r.paid_amount,
+      note: r.payment_note_enc ? decrypt(key, r.payment_note_enc, `payment:${r.id}`) : null,
+    },
+    closedAt: r.closed_at,
     order: decryptJson<OrderSnapshot>(key, r.snapshot_enc, `order:${r.shopify_order_id}`),
   };
 }
@@ -189,17 +238,38 @@ export function getReview(deps: Pick<Deps, 'db' | 'key'>, id: number): Review | 
   return row ? toReview(deps.key, row) : null;
 }
 
-export function listReviews(
-  deps: Pick<Deps, 'db' | 'key'>,
-  filter: 'pending' | 'attention' | 'decided',
-  limit = 200,
-): Review[] {
-  const where = {
-    pending: `r.status = 'pending_review' ORDER BY r.order_created_at ASC`,
-    attention: `(r.flag IS NOT NULL OR (r.status = 'approved' AND r.last_error IS NOT NULL)) ORDER BY r.id DESC`,
-    decided: `r.status != 'pending_review' ORDER BY r.decided_at DESC`,
-  }[filter];
-  return (deps.db.prepare(`${SELECT_REVIEW} WHERE ${where} LIMIT ?`).all(limit) as unknown as ReviewRow[]).map((r) => toReview(deps.key, r));
+/** Queue tabs (review, payment, paid, closed), the cross-tab attention list, and the history page (decided). */
+export type ReviewFilter = 'review' | 'payment' | 'paid' | 'closed' | 'attention' | 'decided';
+export const QUEUE_TABS = ['review', 'payment', 'paid', 'closed'] as const satisfies readonly ReviewFilter[];
+export type QueueTab = (typeof QUEUE_TABS)[number];
+
+const FILTERS: Record<ReviewFilter, { where: string; order: string }> = {
+  review: { where: `r.status = 'pending_review'`, order: 'r.order_created_at ASC' },
+  payment: { where: `r.status = 'awaiting_payment'`, order: 'r.payment_due_at ASC' },
+  paid: {
+    where: `(r.status = 'paid_pending_fulfillment' OR (r.status = 'approved' AND r.delivered_at IS NULL))`,
+    order: 'COALESCE(r.paid_at, r.decided_at) DESC',
+  },
+  closed: {
+    where: `(r.status IN ('denied', 'expired') OR (r.status = 'approved' AND r.delivered_at IS NOT NULL))`,
+    order: 'COALESCE(r.closed_at, r.delivered_at, r.decided_at) DESC',
+  },
+  attention: {
+    where: `(r.flag IS NOT NULL OR (r.status IN ('approved', 'awaiting_payment', 'paid_pending_fulfillment') AND r.last_error IS NOT NULL))`,
+    order: 'r.id DESC',
+  },
+  decided: { where: `r.status != 'pending_review'`, order: 'r.decided_at DESC' },
+};
+
+export function listReviews(deps: Pick<Deps, 'db' | 'key'>, filter: ReviewFilter, limit = 200): Review[] {
+  const { where, order } = FILTERS[filter];
+  return (deps.db.prepare(`${SELECT_REVIEW} WHERE ${where} ORDER BY ${order} LIMIT ?`).all(limit) as unknown as ReviewRow[]).map((r) =>
+    toReview(deps.key, r),
+  );
+}
+
+export function countQueueTabs(db: DB): Record<QueueTab, number> {
+  return db.prepare(`SELECT ${QUEUE_TABS.map((t) => `COALESCE(SUM(${FILTERS[t].where}), 0) AS ${t}`).join(', ')} FROM reviews r`).get() as Record<QueueTab, number>;
 }
 
 export function getReviewIntake(deps: Pick<Deps, 'db' | 'key'>, review: Review): StoredIntake | null {
@@ -211,12 +281,13 @@ export function getReviewIntake(deps: Pick<Deps, 'db' | 'key'>, review: Review):
 export type IngestResult = { reviewId: number; created: boolean } | { skipped: string };
 
 /** Creates the pending review for a Shopify order (idempotent) and links its intake via the `intake_id` attribute. */
-export function ingestOrder(deps: Pick<Deps, 'db' | 'key'>, order: OrderSnapshot, source: string): IngestResult {
+export function ingestOrder(deps: Pick<Deps, 'db' | 'key' | 'payment'>, order: OrderSnapshot, source: string): IngestResult {
   const { db } = deps;
   const existing = db.prepare('SELECT id FROM reviews WHERE shopify_order_id = ?').get(order.id) as { id: number } | undefined;
   if (existing) return { reviewId: existing.id, created: false };
   if (order.cancelledAt) return { skipped: 'order cancelled' };
-  if (!ELIGIBLE_FINANCIAL.includes(order.financialStatus ?? '')) return { skipped: `financial status ${order.financialStatus}` };
+  const eligible = deps.payment.mode === 'zelle' ? ELIGIBLE_FINANCIAL_ZELLE : ELIGIBLE_FINANCIAL;
+  if (!eligible.includes(order.financialStatus ?? '')) return { skipped: `financial status ${order.financialStatus}` };
 
   return tx(db, () => {
     const flags: string[] = [];
@@ -282,12 +353,14 @@ export interface Precheck {
   restricted: string[];
 }
 
-/** Everything that blocks approval. Shown on the review page and enforced again on Approve. */
+/** Everything that blocks approval (or, after a Zelle payment, sending to the pharmacy). Shown on the review page and enforced again on Approve. */
 export async function precheck(deps: Deps, review: Review): Promise<Precheck> {
   const problems: string[] = [];
   const o = review.order;
   if (!review.intakeId) problems.push('No intake questionnaire is linked to this order.');
-  if (review.financialStatus !== 'PAID') problems.push(`Payment status is ${review.financialStatus ?? 'unknown'}; only paid orders can be approved.`);
+  if (review.financialStatus !== 'PAID' && !awaitsZellePayment(deps, review)) {
+    problems.push(`Payment status is ${review.financialStatus ?? 'unknown'}; only paid orders can be approved.`);
+  }
   const a = o.shippingAddress;
   if (!a) problems.push('The order has no shipping address.');
   else {
@@ -337,9 +410,25 @@ export function buildRegenOrder(review: Review, lines: { sku: string; quantity: 
 
 // ---- decisions ------------------------------------------------------------------------
 
+/** Zelle mode and the order is still unpaid: approval asks the customer to pay instead of placing the pharmacy order. */
+export function awaitsZellePayment(deps: Pick<Deps, 'payment'>, review: Pick<Review, 'financialStatus'>): boolean {
+  return deps.payment.mode === 'zelle' && review.financialStatus === 'PENDING';
+}
+
+/** Payment instructions for an `awaiting_payment` case (amount and deadline fixed at approval). */
+export function zelleDetails(deps: Pick<Deps, 'payment'>, p: { amountDue: string; currency: string; dueAt: string }): ZelleDetails {
+  return {
+    recipient: deps.payment.zelleRecipient,
+    displayName: deps.payment.zelleDisplayName,
+    amount: formatMoney({ amount: p.amountDue, currencyCode: p.currency }),
+    dueAt: p.dueAt,
+    windowDays: deps.payment.windowDays,
+  };
+}
+
 const inFlight = new Set<number>();
 
-async function withCaseLock<T>(id: number, fn: () => Promise<T>): Promise<T> {
+export async function withCaseLock<T>(id: number, fn: () => Promise<T>): Promise<T> {
   if (inFlight.has(id)) throw new DecisionError('This case is already being processed. Refresh in a moment.');
   inFlight.add(id);
   try {
@@ -349,27 +438,38 @@ async function withCaseLock<T>(id: number, fn: () => Promise<T>): Promise<T> {
   }
 }
 
-function loadPending(deps: Deps, id: number): Review {
+/** Loads a case that must currently be in `status`. */
+export function loadInStatus(deps: Pick<Deps, 'db' | 'key'>, id: number, status: ReviewStatus): Review {
   const review = getReview(deps, id);
   if (!review) throw new DecisionError('Case not found.');
-  if (review.status !== 'pending_review') throw new DecisionError(`This case was already ${review.status}.`);
+  if (review.status !== status) throw new DecisionError(`This case is ${review.status.replace(/_/g, ' ')}, not ${status.replace(/_/g, ' ')}.`);
   return review;
 }
 
-function failCase(deps: Deps, actor: Actor, reviewId: number, action: string, message: string, detail?: unknown): never {
+/** Stores the error on the case (shown on its page), audits it, and aborts the action. */
+export function failCase(deps: Pick<Deps, 'db' | 'key'>, actor: Actor, reviewId: number, action: string, message: string, detail?: unknown): never {
   deps.db.prepare('UPDATE reviews SET last_error = ? WHERE id = ?').run(message, reviewId);
   audit(deps, { actor, action, reviewId, detail: { error: message, ...(detail === undefined ? {} : { detail }) } });
   throw new DecisionError(message);
 }
 
-async function sendCustomerEmail(deps: Deps, actor: Actor, review: Review, msg: EmailMessage | null, kind: string): Promise<void> {
-  if (!msg) {
+/** Sends a customer email built for the order's email address. A missing address or send failure is stored on the case, not thrown. */
+export async function emailCustomer(
+  deps: Deps,
+  actor: Actor,
+  review: Review,
+  kind: string,
+  build: (to: string, firstName: string | null) => EmailMessage,
+): Promise<void> {
+  const o = review.order;
+  const to = o.email ?? o.customer?.email ?? null;
+  if (!to) {
     deps.db.prepare('UPDATE reviews SET last_error = ? WHERE id = ?').run(`No customer email on the order; ${kind} email not sent.`, review.id);
     audit(deps, { actor, action: 'email_failed', reviewId: review.id, detail: { kind, error: 'no customer email' } });
     return;
   }
   try {
-    const { id } = await deps.mailer.send(msg);
+    const { id } = await deps.mailer.send(build(to, o.customer?.firstName ?? null));
     audit(deps, { actor, action: 'email_sent', reviewId: review.id, detail: { kind, provider: deps.mailer.name, messageId: id } });
   } catch (err) {
     const message = `The ${kind} email could not be sent: ${(err as Error).message}`;
@@ -378,17 +478,60 @@ async function sendCustomerEmail(deps: Deps, actor: Actor, review: Review, msg: 
   }
 }
 
-const customerEmail = (o: OrderSnapshot) => o.email ?? o.customer?.email ?? null;
+/**
+ * Regen POST /orders for the mapped lines (idempotent on externalId). On a 4xx/5xx or a returned `rejected`/`cancelled`
+ * status the error is stored on the case and a DecisionError is thrown; the caller's status change never happens.
+ */
+export async function placePharmacyOrder(
+  deps: Deps,
+  actor: Actor,
+  review: Review,
+  lines: { sku: string; quantity: number }[],
+): Promise<{ order: RegenOrder; replay: boolean }> {
+  const request = buildRegenOrder(review, lines, deps.externalIdPrefix);
+  let regenOrder: RegenOrder;
+  let replay: boolean;
+  try {
+    const res = await deps.regen.createOrder(request);
+    regenOrder = res.body;
+    replay = res.status === 200;
+  } catch (err) {
+    const message =
+      err instanceof RegenError
+        ? `Regen did not accept the order (${err.status} ${err.code}): ${err.message}`
+        : `Could not reach Regen: ${(err as Error).message}`;
+    failCase(deps, actor, review.id, 'regen_error', message, err instanceof RegenError ? err.details : undefined);
+  }
+  deps.db
+    .prepare(
+      `UPDATE reviews SET regen_external_id = ?, regen_reference = ?, regen_status = ?, regen_status_reason = ?, regen_updated_at = ?
+       WHERE id = ?`,
+    )
+    .run(request.externalId, regenOrder.orderReference, regenOrder.status, regenOrder.statusReason, regenOrder.updatedAt ?? now(), review.id);
+  if (regenOrder.status === 'rejected' || regenOrder.status === 'cancelled') {
+    await notifyRegenProblem(deps, review.id, review.orderName, regenOrder.status);
+    failCase(deps, actor, review.id, 'regen_error', `Regen ${regenOrder.status} the order: ${regenOrder.statusReason ?? 'no reason given'}`);
+  }
+  return { order: regenOrder, replay };
+}
+
+export const regenAuditDetail = (placed: { order: RegenOrder; replay: boolean } | null) =>
+  placed
+    ? { regenExternalId: placed.order.externalId, regenStatus: placed.order.status, regenReference: placed.order.orderReference, replay: placed.replay }
+    : { regen: 'no pharmacy items on this order' };
 
 /**
- * Approve: prechecks (mapping, state restrictions, payment) → Regen order → mark approved → approval email.
- * The customer is only emailed once the pharmacy has accepted the order request; if Regen rejects it
- * (4xx/5xx or status "rejected"), the error is stored on the case and it stays pending.
+ * Approve, after prechecks (mapping, state restrictions, payment):
+ * - Paid order (card): Regen order → mark approved → approval email. The customer is only emailed once the pharmacy
+ *   has accepted the order request; if Regen rejects it (4xx/5xx or status "rejected"), the error is stored on the
+ *   case and it stays pending.
+ * - Unpaid order in Zelle mode: → awaiting_payment with the amount due and deadline → approval email with Zelle
+ *   instructions. The pharmacy order is placed later, by markPaymentReceived (payments.ts).
  */
-export async function approve(deps: Deps, actor: Actor, reviewId: number, note: string): Promise<void> {
+export async function approve(deps: Deps, actor: Actor, reviewId: number, note: string): Promise<ReviewStatus> {
   if (!note.trim()) throw new DecisionError('A note is required to approve.');
-  await withCaseLock(reviewId, async () => {
-    const review = await refreshOrder(deps, actor, loadPending(deps, reviewId));
+  return withCaseLock(reviewId, async () => {
+    const review = await refreshOrder(deps, actor, loadInStatus(deps, reviewId, 'pending_review'));
     if (review.order.cancelledAt) failCase(deps, actor, reviewId, 'approve_blocked', 'The order was cancelled in Shopify; it cannot be approved.');
     const check = await precheck(deps, review);
     if (check.problems.length) {
@@ -396,61 +539,53 @@ export async function approve(deps: Deps, actor: Actor, reviewId: number, note: 
       throw new DecisionError(`Approval blocked: ${check.problems.join(' ')}`);
     }
 
-    let regenOrder: RegenOrder | null = null;
-    let replay = false;
-    if (check.mapped.lines.length) {
-      const request = buildRegenOrder(review, check.mapped.lines, deps.externalIdPrefix);
-      try {
-        const res = await deps.regen.createOrder(request);
-        regenOrder = res.body;
-        replay = res.status === 200;
-      } catch (err) {
-        const message =
-          err instanceof RegenError
-            ? `Regen did not accept the order (${err.status} ${err.code}): ${err.message}`
-            : `Could not reach Regen: ${(err as Error).message}`;
-        failCase(deps, actor, reviewId, 'regen_error', message, err instanceof RegenError ? err.details : undefined);
-      }
+    if (awaitsZellePayment(deps, review)) {
+      const total = review.order.total;
+      if (!total) failCase(deps, actor, reviewId, 'approve_blocked', 'Shopify did not return the order total; try again.');
+      const decidedAt = new Date();
+      const payment = {
+        amountDue: total.amount,
+        currency: total.currencyCode,
+        // The customer is told a day ("pay by Saturday, December 27"), so the window runs to the end of that day.
+        dueAt: endOfBusinessDay(new Date(decidedAt.getTime() + deps.payment.windowDays * DAY_MS)).toISOString(),
+      };
       deps.db
         .prepare(
-          `UPDATE reviews SET regen_external_id = ?, regen_reference = ?, regen_status = ?, regen_status_reason = ?, regen_updated_at = ?
-           WHERE id = ?`,
+          `UPDATE reviews SET status = 'awaiting_payment', decided_by = ?, decided_at = ?, decision_note_enc = ?,
+             amount_due = ?, currency = ?, payment_due_at = ?, last_error = NULL WHERE id = ?`,
         )
-        .run(request.externalId, regenOrder.orderReference, regenOrder.status, regenOrder.statusReason, regenOrder.updatedAt ?? now(), reviewId);
-      if (regenOrder.status === 'rejected' || regenOrder.status === 'cancelled') {
-        failCase(deps, actor, reviewId, 'regen_error', `Regen ${regenOrder.status} the order: ${regenOrder.statusReason ?? 'no reason given'}`);
-      }
+        .run(actor.id, decidedAt.toISOString(), encrypt(deps.key, note.trim(), `decision:${reviewId}`), payment.amountDue, payment.currency, payment.dueAt, reviewId);
+      audit(deps, { actor, action: 'approved', reviewId, note: note.trim(), detail: { payment: 'zelle', ...payment } });
+      const z = zelleDetails(deps, payment);
+      await emailCustomer(deps, actor, review, 'approval_zelle', (to, firstName) => approvalZelleEmail(to, firstName, review.orderName, z));
+      return 'awaiting_payment';
     }
 
+    const placed = check.mapped.lines.length ? await placePharmacyOrder(deps, actor, review, check.mapped.lines) : null;
     deps.db
       .prepare(`UPDATE reviews SET status = 'approved', decided_by = ?, decided_at = ?, decision_note_enc = ?, last_error = NULL WHERE id = ?`)
       .run(actor.id, now(), encrypt(deps.key, note.trim(), `decision:${reviewId}`), reviewId);
-    audit(deps, {
-      actor,
-      action: 'approved',
-      reviewId,
-      note: note.trim(),
-      detail: regenOrder
-        ? { regenExternalId: regenOrder.externalId, regenStatus: regenOrder.status, regenReference: regenOrder.orderReference, replay }
-        : { regen: 'no pharmacy items on this order' },
-    });
-    const o = review.order;
-    const to = customerEmail(o);
-    await sendCustomerEmail(deps, actor, review, to ? approvalEmail(to, o.customer?.firstName ?? null, o.name) : null, 'approval');
+    audit(deps, { actor, action: 'approved', reviewId, note: note.trim(), detail: regenAuditDetail(placed) });
+    await emailCustomer(deps, actor, review, 'approval', (to, firstName) => approvalEmail(to, firstName, review.orderName));
+    return 'approved';
   });
 }
 
-/** Deny: Shopify orderCancel (refund to original payment, restock, no Shopify email) → mark denied → denial email. */
-export async function deny(deps: Deps, actor: Actor, reviewId: number, note: string): Promise<void> {
+/**
+ * Deny: Shopify orderCancel (restock, no Shopify email) → mark denied → denial email. A paid order is refunded to the
+ * original payment method; an unpaid Zelle order is cancelled without a refund (nothing was collected).
+ */
+export async function deny(deps: Deps, actor: Actor, reviewId: number, note: string): Promise<{ refunded: boolean }> {
   if (!note.trim()) throw new DecisionError('A note is required to deny.');
-  await withCaseLock(reviewId, async () => {
-    const review = await refreshOrder(deps, actor, loadPending(deps, reviewId));
+  return withCaseLock(reviewId, async () => {
+    const review = await refreshOrder(deps, actor, loadInStatus(deps, reviewId, 'pending_review'));
+    const refund = !awaitsZellePayment(deps, review);
     const alreadyCancelled = review.order.cancelledAt !== null;
     if (!alreadyCancelled) {
       try {
-        await deps.shopify.cancelOrder(review.shopifyOrderId, `Not approved at medical review (portal case ${review.id}).`);
+        await deps.shopify.cancelOrder(review.shopifyOrderId, `Not approved at medical review (portal case ${review.id}).`, { refund });
       } catch (err) {
-        failCase(deps, actor, reviewId, 'shopify_cancel_error', `Shopify could not cancel and refund the order: ${(err as Error).message}`);
+        failCase(deps, actor, reviewId, 'shopify_cancel_error', `Shopify could not cancel${refund ? ' and refund' : ''} the order: ${(err as Error).message}`);
       }
     }
     deps.db
@@ -460,7 +595,7 @@ export async function deny(deps: Deps, actor: Actor, reviewId: number, note: str
         now(),
         encrypt(deps.key, note.trim(), `decision:${reviewId}`),
         alreadyCancelled
-          ? 'The order was already cancelled in Shopify, so the portal did not cancel or refund it and sent no denial email. Check the refund and contact the customer.'
+          ? `The order was already cancelled in Shopify, so the portal did not cancel it and sent no denial email. ${refund ? 'Check the refund and contact the customer.' : 'Contact the customer.'}`
           : null,
         reviewId,
       );
@@ -469,17 +604,22 @@ export async function deny(deps: Deps, actor: Actor, reviewId: number, note: str
       action: 'denied',
       reviewId,
       note: note.trim(),
-      detail: { shopify: alreadyCancelled ? 'already cancelled in Shopify; no action taken' : 'orderCancel requested (refund, restock)' },
+      detail: {
+        shopify: alreadyCancelled
+          ? 'already cancelled in Shopify; no action taken'
+          : refund
+            ? 'orderCancel requested (refund, restock)'
+            : 'orderCancel requested (unpaid: no refund; restock)',
+      },
     });
-    if (alreadyCancelled) return;
-    const o = review.order;
-    const to = customerEmail(o);
-    await sendCustomerEmail(deps, actor, review, to ? denialEmail(to, o.customer?.firstName ?? null, o.name) : null, 'denial');
+    if (alreadyCancelled) return { refunded: false };
+    await emailCustomer(deps, actor, review, 'denial', (to, firstName) => denialEmail(to, firstName, review.orderName, refund));
+    return { refunded: refund };
   });
 }
 
-/** Re-reads the order from Shopify before a decision, so a cancelled, unpaid or re-addressed order is acted on as it is now. */
-async function refreshOrder(deps: Deps, actor: Actor, review: Review): Promise<Review> {
+/** Re-reads the order from Shopify before acting, so a cancelled, unpaid or re-addressed order is acted on as it is now. */
+export async function refreshOrder(deps: Deps, actor: Actor, review: Review): Promise<Review> {
   let fresh: OrderSnapshot | null;
   try {
     fresh = await deps.shopify.getOrder(review.shopifyOrderId);
@@ -510,8 +650,10 @@ export function clearFlag(deps: Pick<Deps, 'db' | 'key'>, actor: Actor, reviewId
 /** Applies a Regen order state (from a webhook or the poller). Returns 'unknown' for orders that aren't ours. */
 export async function applyRegenOrder(deps: Deps, order: RegenOrder, source: string): Promise<'unknown' | 'stale' | 'applied'> {
   const row = deps.db
-    .prepare('SELECT id, regen_status, regen_updated_at, delivered_at FROM reviews WHERE regen_external_id = ?')
-    .get(order.externalId) as { id: number; regen_status: string | null; regen_updated_at: string | null; delivered_at: string | null } | undefined;
+    .prepare('SELECT id, order_name, regen_status, regen_updated_at, delivered_at FROM reviews WHERE regen_external_id = ?')
+    .get(order.externalId) as
+    | { id: number; order_name: string; regen_status: string | null; regen_updated_at: string | null; delivered_at: string | null }
+    | undefined;
   if (!row) return 'unknown';
   const actor: Actor = { id: null, label: `system:${source}` };
   if (row.regen_updated_at && order.updatedAt && Date.parse(order.updatedAt) < Date.parse(row.regen_updated_at)) {
@@ -540,6 +682,7 @@ export async function applyRegenOrder(deps: Deps, order: RegenOrder, source: str
     deps.db
       .prepare('UPDATE reviews SET flag = ? WHERE id = ?')
       .run(`Regen ${order.status} this order${order.statusReason ? `: ${order.statusReason}` : ''}. The customer has paid; decide on refund or re-order.`, row.id);
+    await notifyRegenProblem(deps, row.id, row.order_name, order.status);
   }
   if (f?.status === 'delivered' && !row.delivered_at) {
     deps.db.prepare('UPDATE reviews SET delivered_at = ? WHERE id = ?').run(f.deliveredAt ?? now(), row.id);

@@ -98,3 +98,25 @@ with `{"themeId": "gid://shopify/OnlineStoreTheme/189922017450", "files": [{"fil
   "presets":[{"name":"UW intake"}]}
  {% endschema %}
 ```
+
+## Suggested copy: pay after provider approval (not applied)
+
+With `PAYMENT_MODE=zelle` the customer pays only after approval, by Zelle. The intake's final screen already says
+"no charge today"; these replacements make the rest of the flow explicit. They are suggestions only: neither
+`patched/` nor the live theme was changed for them. If you adopt them, edit the `msg` object in `finish()` (the
+`review:` and `ok:` entries, line 71–72 of `patched/sections/uw-intake.liquid`), keep the `\'` escapes, and record the
+new MD5 above.
+
+- `ok` (no answers flagged):
+  - Title: `Thank you — your intake is complete`
+  - Text: `Last step: confirm your details on the next page. Nothing is charged today. A licensed provider will review your answers, usually within 1 to 2 business days. If your order is approved, we\'ll email you the amount due and how to pay by Zelle; your order ships once your payment is confirmed.`
+- `review` (answers flagged for a closer look):
+  - Title: `Thank you — a provider will review your answers`
+  - Text: `A few of your answers need a closer look by a licensed provider before any treatment is approved. Confirm your details on the next page. Nothing is charged today: if your order is approved, we\'ll email you how to pay by Zelle, and your order ships once your payment is confirmed. The provider may contact you with follow-up questions.`
+- Button (`Continue to request`, unchanged): already avoids "pay" / "buy".
+- Optional `review_banner` (section setting, theme editor, no code change): `How it works: complete this short
+  questionnaire → confirm your details (no payment today) → a licensed provider reviews your answers → if approved,
+  pay by Zelle within 5 days → your order ships.`
+
+At checkout the customer chooses the manual payment method "Zelle (pay after provider approval)"; its checkout and
+order-status text is in the main README ("What remains for the store", step 1).

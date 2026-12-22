@@ -4,16 +4,18 @@ import { describe, test } from 'node:test';
 import { createApp } from '../src/app.ts';
 import type { Hono } from 'hono';
 import { createUser } from '../src/auth.ts';
-import { getReview } from '../src/reviews.ts';
+import { createIntake, parseIntakePayload } from '../src/intake.ts';
+import { approve, getReview, ingestOrder } from '../src/reviews.ts';
 import { signRegen } from '../src/signatures.ts';
+import { upsertSkuMapping } from '../src/skumap.ts';
 import { makeDeps, order } from './helpers.ts';
 
 const SHOPIFY_SECRET = 'shopify-secret';
 const REGEN_SECRET = 'regen-secret';
 const ORIGIN = 'https://unearthed-wellness.com';
 
-function setup() {
-  const ctx = makeDeps();
+function setup(paymentMode: 'card' | 'zelle' = 'card') {
+  const ctx = makeDeps({ paymentMode });
   const app = createApp({
     deps: ctx.deps,
     production: false,
@@ -145,5 +147,33 @@ describe('admin portal auth', () => {
     const session = res.headers.getSetCookie().find((c) => c.startsWith('uwp_session='))!.split(';')[0];
     const csrf = /name="_csrf" value="([^"]+)"/.exec(await (await app.request('/admin', { headers: { cookie: session } })).text())![1];
     assert.equal((await post(app, '/admin/reviews/1/approve', session, { note: 'x', _csrf: csrf })).status, 403);
+  });
+
+  test('zelle: the Awaiting payment tab lists the order, and an admin can record the payment', async () => {
+    const { app, deps, regen, shopify } = setup('zelle');
+    upsertSkuMapping(deps.db, { variantId: '111', label: 'BPC-157', regenSku: '36', quantity: 1 }, 'admin');
+    const intakeId = createIntake(deps.db, deps.key, parseIntakePayload({ productHandle: 'bpc-157', answers: { state: 'Texas' } }));
+    const o = order({ intakeId, financialStatus: 'PENDING' });
+    shopify.orders.set(o.id, o);
+    ingestOrder(deps, o, 'test');
+    await approve(deps, { id: null, label: 'dr@unearthed.test' }, 1, 'ok');
+
+    await createUser(deps.db, { email: 'admin@unearthed.test', name: 'Admin', role: 'admin', password: 'a-long-password-123' });
+    const f = await loginForm(app);
+    const res = await post(app, '/login', f.cookie, { email: 'admin@unearthed.test', password: 'a-long-password-123', _csrf: f.csrf });
+    const session = res.headers.getSetCookie().find((c) => c.startsWith('uwp_session='))!.split(';')[0];
+    const page = await (await app.request('/admin?tab=payment', { headers: { cookie: session } })).text();
+    assert.match(page, /class="active" aria-current="page">Awaiting payment <span class="count">1<\/span>/);
+    assert.match(page, /#1001/);
+    assert.match(page, /\$149\.00/);
+    assert.match(page, /5 days left/);
+    const csrf = /name="_csrf" value="([^"]+)"/.exec(page)![1];
+
+    const paid = await post(app, '/admin/reviews/1/payment', session, { amount: '149.00', note: 'conf 42', _csrf: csrf });
+    assert.equal(paid.status, 303);
+    assert.equal(paid.headers.get('location'), '/admin/reviews/1?done=paid');
+    assert.equal(getReview(deps, 1)?.status, 'approved');
+    assert.deepEqual(shopify.markedPaid, [o.id]);
+    assert.equal(regen.requests.length, 1);
   });
 });

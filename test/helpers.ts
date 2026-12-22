@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import type { PaymentMode } from '../src/config.ts';
 import { openDb } from '../src/db.ts';
 import { LogMailer } from '../src/email.ts';
 import type { RegenOrder, RegenOrderRequest, RegenPort, RegenProduct, RegenResponse } from '../src/regen.ts';
@@ -7,7 +8,8 @@ import type { OrderSnapshot, ShopifyPort, Tracking } from '../src/shopify.ts';
 
 export class FakeShopify implements ShopifyPort {
   orders = new Map<string, OrderSnapshot>();
-  cancelled: { id: string; note: string }[] = [];
+  cancelled: { id: string; note: string; refund: boolean }[] = [];
+  markedPaid: string[] = [];
   fulfilled: { id: string; tracking: Tracking }[] = [];
   trackingUpdates: { fulfillmentId: string; tracking: Tracking }[] = [];
   cancelError: Error | null = null;
@@ -18,9 +20,16 @@ export class FakeShopify implements ShopifyPort {
   async listOrdersCreatedSince(since: string) {
     return [...this.orders.values()].filter((o) => o.createdAt >= since);
   }
-  async cancelOrder(id: string, note: string) {
+  async cancelOrder(id: string, note: string, opts: { refund: boolean }) {
     if (this.cancelError) throw this.cancelError;
-    this.cancelled.push({ id, note });
+    this.cancelled.push({ id, note, refund: opts.refund });
+    const o = this.orders.get(id);
+    if (o) this.orders.set(id, { ...o, cancelledAt: new Date().toISOString() });
+  }
+  async markOrderPaid(id: string) {
+    this.markedPaid.push(id);
+    const o = this.orders.get(id);
+    if (o) this.orders.set(id, { ...o, financialStatus: 'PAID' });
   }
   async fulfillOrder(id: string, tracking: Tracking) {
     this.fulfilled.push({ id, tracking });
@@ -94,14 +103,16 @@ export function order(over: Partial<OrderSnapshot> = {}): OrderSnapshot {
     },
     lines: [{ variantId: '111', productHandle: 'bpc-157', title: 'BPC-157', quantity: 1 }],
     intakeId: null,
+    total: { amount: '149.00', currencyCode: 'USD' },
     ...over,
   };
 }
 
-export function makeDeps() {
+/** `paymentMode` defaults to card: the original suites cover the card (paid at checkout) flow. */
+export function makeDeps(opts: { paymentMode?: PaymentMode } = {}) {
   const shopify = new FakeShopify();
   const regen = new FakeRegen();
-  const mailer = new LogMailer();
+  const mailer = new LogMailer({ from: 'Unearthed Wellness <hello@unearthed-wellness.com>' });
   quietMailer(mailer);
   const deps: Deps = {
     db: openDb(':memory:'),
@@ -110,6 +121,15 @@ export function makeDeps() {
     regen,
     mailer,
     externalIdPrefix: 'UW-',
+    payment: {
+      mode: opts.paymentMode ?? 'card',
+      zelleRecipient: 'eadenwellness@gmail.com',
+      zelleDisplayName: 'Eaden Inc.',
+      windowDays: 5,
+      reminderDays: 3,
+      storeUrl: 'https://unearthed-wellness.com',
+    },
+    notify: { emails: ['eadenwellness@gmail.com'], portalBaseUrl: 'https://portal.test' },
     log: () => {},
   };
   return { deps, shopify, regen, mailer };
