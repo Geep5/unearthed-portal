@@ -22,6 +22,7 @@ const deps: Deps = {
   externalIdPrefix: config.regen.externalIdPrefix,
   payment: config.payment,
   notify: config.notify,
+  blockedShipStates: config.blockedShipStates,
   log: (msg) => console.log(`${new Date().toISOString()} ${msg}`),
 };
 

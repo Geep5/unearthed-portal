@@ -218,6 +218,7 @@ record({
       storeUrl: 'https://unearthed-wellness.com',
     },
     notify: { emails: [], portalBaseUrl: 'http://localhost:8080' },
+    blockedShipStates: ['AL', 'MS', 'SC'],
     log: () => {},
   };
   const app = createApp({

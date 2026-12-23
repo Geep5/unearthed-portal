@@ -130,6 +130,7 @@ export function makeDeps(opts: { paymentMode?: PaymentMode } = {}) {
       storeUrl: 'https://unearthed-wellness.com',
     },
     notify: { emails: ['eadenwellness@gmail.com'], portalBaseUrl: 'https://portal.test' },
+    blockedShipStates: ['AL', 'MS', 'SC'],
     log: () => {},
   };
   return { deps, shopify, regen, mailer };

@@ -20,6 +20,8 @@ export interface Deps {
   externalIdPrefix: string;
   payment: PaymentSettings;
   notify: NotifySettings;
+  /** Two-letter states no order may ship to. */
+  blockedShipStates: string[];
   log?: (msg: string) => void;
 }
 
@@ -366,6 +368,9 @@ export async function precheck(deps: Deps, review: Review): Promise<Precheck> {
   else {
     if (a.country && a.country !== 'US') problems.push(`Ship-to country is ${a.country}; the pharmacy ships to the US only.`);
     if (!a.state) problems.push('The shipping address has no state.');
+    else if (deps.blockedShipStates.includes(a.state.toUpperCase())) {
+      problems.push(`Unearthed does not ship to ${a.state}: no peptides can be sent there.`);
+    }
   }
   const mapped = mapOrderLines(deps.db, o.lines);
   for (const l of mapped.unmapped) {

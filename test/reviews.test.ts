@@ -104,6 +104,16 @@ describe('approve', () => {
     assert.ok(listAudit(deps, { reviewId }).some((a) => a.action === 'approve_blocked'));
   });
 
+  test('is blocked for a state Unearthed never ships to, even when Regen lists no restriction for the SKU', async () => {
+    const { deps, regen, reviewId } = setup({
+      shippingAddress: { name: 'A', line1: '1 St', line2: null, city: 'Columbia', state: 'sc', postalCode: '29201', country: 'US', phone: null },
+    });
+    regen.restrictions = [];
+    await assert.rejects(approve(deps, director, reviewId, 'ok'), /does not ship to sc/);
+    assert.equal(regen.requests.length, 0);
+    assert.equal(getReview(deps, reviewId)?.status, 'pending_review');
+  });
+
   test('is blocked for unmapped variants and unpaid orders', async () => {
     const { deps, regen, reviewId } = setup({
       id: 'gid://shopify/Order/77',

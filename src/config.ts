@@ -21,6 +21,8 @@ export interface Config {
   payment: PaymentSettings;
   notify: NotifySettings;
   pollIntervalMs: number;
+  /** Two-letter states no order may ship to (Regen: no peptides to AL, MS, SC). */
+  blockedShipStates: string[];
 }
 
 export type PaymentMode = 'zelle' | 'card';
@@ -124,5 +126,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       portalBaseUrl: (env.PORTAL_BASE_URL || publicUrl).replace(/\/$/, ''),
     },
     pollIntervalMs: Number(env.POLL_INTERVAL_MS ?? 10 * 60_000),
+    blockedShipStates: list(env.BLOCKED_SHIP_STATES ?? 'AL,MS,SC').map((s) => s.toUpperCase()),
   };
 }
