@@ -76,7 +76,7 @@ export function layout(opts: { title: string; user?: User; csrf?: string; body: 
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <title>${opts.title} · Unearthed Review Portal</title>
-<link rel="stylesheet" href="/static/portal.css">
+<link rel="stylesheet" href="/static/portal.css?v=2">
 </head>
 <body>
 <header class="top">
