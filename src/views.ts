@@ -80,7 +80,7 @@ export function layout(opts: { title: string; user?: User; csrf?: string; body: 
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="/admin">Unearthed <span>Review Portal</span></a>
+  <a class="brand" href="/admin"><img src="/static/uw-logo.png" alt="Unearthed Wellness" width="181" height="22"><span>Review Portal</span></a>
   ${
     user && csrf
       ? html`<nav>
@@ -106,7 +106,8 @@ export function loginPage(opts: { csrf: string; error?: string | null; email?: s
   return layout({
     title: 'Sign in',
     error: opts.error,
-    body: html`<section class="card narrow">
+    body: html`<section class="card narrow login">
+  <p class="eyebrow">Review portal</p>
   <h1>Sign in</h1>
   <form method="post" action="/login" class="stack">
     ${csrfField(opts.csrf)}

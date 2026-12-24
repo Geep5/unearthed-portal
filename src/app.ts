@@ -53,6 +53,12 @@ export interface AppOptions {
 type Env = { Variables: { user: User; csrf: string } };
 
 const CSS = readFileSync(new URL('./static/portal.css', import.meta.url), 'utf8');
+const ASSETS: Record<string, { body: Buffer; type: string }> = Object.fromEntries(
+  ([['uw-logo.png', 'image/png'], ['inter.woff2', 'font/woff2'], ['roboto-mono.woff2', 'font/woff2']] as const).map(([name, type]) => [
+    name,
+    { body: readFileSync(new URL(`./static/${name}`, import.meta.url)), type },
+  ]),
+);
 
 const DONE: Record<string, string> = {
   approved: 'Approved. The pharmacy order was placed and the customer was emailed.',
@@ -97,7 +103,7 @@ export function createApp(opts: AppOptions): Hono {
     c.header('X-Frame-Options', 'DENY');
     c.header(
       'Content-Security-Policy',
-      "default-src 'none'; style-src 'self'; img-src 'self' data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+      "default-src 'none'; style-src 'self'; img-src 'self' data:; font-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
     );
     if (opts.production) c.header('Strict-Transport-Security', 'max-age=63072000; includeSubDomains');
     await next();
@@ -105,6 +111,10 @@ export function createApp(opts: AppOptions): Hono {
 
   app.get('/healthz', (c) => c.text('ok'));
   app.get('/static/portal.css', (c) => c.body(CSS, 200, { 'content-type': 'text/css; charset=utf-8', 'cache-control': 'public, max-age=3600' }));
+  app.get('/static/:name', (c) => {
+    const asset = ASSETS[c.req.param('name')];
+    return asset ? c.body(new Uint8Array(asset.body), 200, { 'content-type': asset.type, 'cache-control': 'public, max-age=86400' }) : c.notFound();
+  });
   app.get('/', (c) => c.redirect('/admin'));
 
   // ---- public intake API ---------------------------------------------------------
